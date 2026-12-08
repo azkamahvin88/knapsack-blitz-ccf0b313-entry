@@ -9,10 +9,10 @@ An adaptive exact 0/1 knapsack solver in pure Python (stdlib only). Per case it 
 ## Run it
 
 ```sh
-KNAPSACK_INPUT_DIR=examples/input KNAPSACK_OUTPUT_DIR=out python3 main.py
+python3 main.py
 ```
 
-On the grader it runs as `python3 -P -s /bot/main.py` with `/input/<id>.in` mounted and writes `/output/<id>.out` (the two environment variables only override the directories for local runs). Verify against the public examples: `diff -r out examples/reference`.
+On the grader it runs as `python3 -P -s /bot/main.py` with `/input/<id>.in` mounted and writes `/output/<id>.out`. For local runs the directories can be overridden with `KNAPSACK_INPUT_DIR` / `KNAPSACK_OUTPUT_DIR` (defaults `/input` and `/output`); verify against the competition kit's public examples by pointing the input dir at the kit's `examples/input` and diffing the output against `examples/reference`. (The kit's example data is not shipped in this repo — the grader has its own copies.)
 
 ## How it works
 
