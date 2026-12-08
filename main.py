@@ -150,18 +150,37 @@ def swar_value(items, W):
             lowcache[v] = lowinf
         cand = (((dp + ONES * w) << s) & FIELDMASK) | lowinf
         dp = _swar_min(dp, cand, H, shift1)
-    # extract fields and scan from the top (dp[v] is not monotone in v)
-    nbytes = (k * nfields + 7) // 8
-    raw = dp.to_bytes(nbytes, "little")
+    # extract fields and scan from the top (dp[v] is not monotone in v);
+    # a direct shift reads field v exactly, no byte slicing needed.
     for v in range(vmax, -1, -1):
-        bit = v * k
-        if (int.from_bytes(raw[bit // 8:(bit + k + 7) // 8], "little")
-                >> (bit % 8)) & FIELD <= W:
+        if ((dp >> (v * k)) & FIELD) <= W:
             return v
     return 0
 
 
 # ------------------------------------------------------------------ frontier
+def _pareto_compress(pairs):
+    """Compress a weight-sorted (w, v) list into Pareto-optimal (ws, vs):
+    for equal weights keep the max value, then keep only entries whose
+    value strictly increases.  `pairs` must be sorted by (weight, value)."""
+    ws, vs = [], []
+    mx = -1
+    i = 0
+    m = len(pairs)
+    while i < m:
+        w, _ = pairs[i]
+        j = i
+        while j + 1 < m and pairs[j + 1][0] == w:
+            j += 1
+        v = pairs[j][1]
+        if v > mx:
+            ws.append(w)
+            vs.append(v)
+            mx = v
+        i = j + 1
+    return ws, vs
+
+
 def frontier(items, W):
     """Pareto-frontier DP (weight-sorted, value-monotone). Safety net."""
     ws = [0]
@@ -172,22 +191,7 @@ def frontier(items, W):
             continue
         cand = [(ws[i] + wi, vs[i] + vi) for i in range(j)]
         merged = sorted(list(zip(ws, vs)) + cand)
-        nws, nvs = [], []
-        mx = -1
-        i = 0
-        m = len(merged)
-        while i < m:
-            w, _ = merged[i]
-            jj = i
-            while jj + 1 < m and merged[jj + 1][0] == w:
-                jj += 1
-            v = merged[jj][1]
-            if v > mx:
-                nws.append(w)
-                nvs.append(v)
-                mx = v
-            i = jj + 1
-        ws, vs = nws, nvs
+        ws, vs = _pareto_compress(merged)
     return vs[-1] if vs else 0
 
 
@@ -209,21 +213,7 @@ def mitm(items, W):
     B = _subsets(items[h:], W)
     A.sort()
     # dedupe equal weights (keep max v) + prefix max
-    aw, av = [], []
-    mx = -1
-    i = 0
-    m = len(A)
-    while i < m:
-        w, _ = A[i]
-        j = i
-        while j + 1 < m and A[j + 1][0] == w:
-            j += 1
-        v = A[j][1]
-        if v > mx:
-            aw.append(w)
-            av.append(v)
-            mx = v
-        i = j + 1
+    aw, av = _pareto_compress(A)
     best = 0
     for (wb, vb) in B:
         rem = W - wb
