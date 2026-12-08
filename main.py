@@ -72,6 +72,23 @@ def _swar_setup(nfields, k):
     return ONES, H, FIELDMASK, FIELD
 
 
+def _swar_max(dp, cand, H, shift1):
+    """Per-field max of two SWAR-packed vectors (same field width k).
+    H has the top bit of every field set; shift1 = k - 1.  The subtraction
+    sets H exactly where dp >= cand, and the select mask keeps dp there
+    and cand elsewhere."""
+    m = ((dp | H) - cand) & H
+    sel = m - (m >> shift1)
+    return cand ^ ((dp ^ cand) & sel)
+
+
+def _swar_min(dp, cand, H, shift1):
+    """Per-field min of two SWAR-packed vectors (same layout as _swar_max)."""
+    m = ((cand | H) - dp) & H
+    sel = m - (m >> shift1)
+    return cand ^ ((dp ^ cand) & sel)
+
+
 def swar_weight(items, W):
     """Max-value DP over capacities via SWAR big-int packing.
     items: (w, v) usable (w <= W), v > 0.  Returns max value, weight <= W."""
@@ -95,10 +112,7 @@ def swar_weight(items, W):
     for (w, v) in items:
         s = w * k
         cand = ((dp + ONES * v) << s) & FIELDMASK
-        # per-field max(dp, cand): H is set exactly where dp >= cand
-        m = ((dp | H) - cand) & H
-        sel = m - (m >> shift1)
-        dp = cand ^ ((dp ^ cand) & sel)
+        dp = _swar_max(dp, cand, H, shift1)
     return (dp >> (W * k)) & FIELD
 
 
@@ -135,10 +149,7 @@ def swar_value(items, W):
             lowinf = ((1 << s) - 1) & INFPAT
             lowcache[v] = lowinf
         cand = (((dp + ONES * w) << s) & FIELDMASK) | lowinf
-        # per-field min(dp, cand): H is set exactly where cand >= dp
-        m = ((cand | H) - dp) & H
-        sel = m - (m >> shift1)
-        dp = cand ^ ((dp ^ cand) & sel)
+        dp = _swar_min(dp, cand, H, shift1)
     # extract fields and scan from the top (dp[v] is not monotone in v)
     nbytes = (k * nfields + 7) // 8
     raw = dp.to_bytes(nbytes, "little")
@@ -314,9 +325,7 @@ def grouped_weight(items, W, groups=None):
             pref += vs_[kk - 1]
             s = kk * w * k
             cand = ((base + ONES * pref) << s) & FIELDMASK
-            m = ((dp | H) - cand) & H
-            sel = m - (m >> shift1)
-            dp = cand ^ ((dp ^ cand) & sel)
+            dp = _swar_max(dp, cand, H, shift1)
     return (dp >> (W * k)) & FIELD
 
 
