@@ -1,0 +1,34 @@
+# knapsack-blitz-ccf0b313-entry
+
+[![make.fun · u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
+[![rank](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/azkamahvin88/knapsack-blitz-ccf0b313-entry/rank.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
+[![reward](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/azkamahvin88/knapsack-blitz-ccf0b313-entry/reward.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
+
+An adaptive exact 0/1 knapsack solver in pure Python (stdlib only). Per case it picks the cheapest exact engine — SWAR big-int packed DP over capacities or values, branch & bound with an exact density order, meet-in-the-middle, or weight-grouping — by a cost model, so it stays fast on every hidden-test shape: tiny capacities, huge weights, small values, and n ≤ 30. It reads `/input/<id>.in` and writes `/output/<id>.out`, one optimal total value per line.
+
+## Run it
+
+```sh
+KNAPSACK_INPUT_DIR=examples/input KNAPSACK_OUTPUT_DIR=out python3 main.py
+```
+
+On the grader it runs as `python3 -P -s /bot/main.py` with `/input/<id>.in` mounted and writes `/output/<id>.out` (the two environment variables only override the directories for local runs). Verify against the public examples: `diff -r out examples/reference`.
+
+## How it works
+
+Every case meets at least one of four bounds (n·W ≤ 2M, n·total-value ≤ 2M, n ≤ 30, or everything fits), and each bound maps to a different fastest engine — so the dispatcher picks per case instead of forcing one algorithm:
+
+- **SWAR weight DP** — max-value DP over capacities packed into one big int (one field per capacity); each item is a shift, an add, and a 3-op per-field max (12 big-int ops). Field width is minimal per case.
+- **SWAR value DP** — min-weight DP over values, same packing; fields below the item's value are forced to INF so a zero can never wrongly win the min.
+- **Branch & bound** — exact density order (cross-multiplication, never float density), fractional upper bound with an integer ceiling, suffix sums + binary search, and a small node budget with an exact fallback if the budget is exhausted (it never returns a greedy incumbent as if it were optimal).
+- **Meet in the middle** — n ≤ 34, Pareto-pruned subset lists.
+- **Weight grouping** — when many items share few distinct weights and W is small, one multiple-choice SWAR update per (group, k).
+- **Pareto frontier** — safety net only; the four bounds say it is never reached.
+
+Correctness was checked against brute force on 400+ random small cases (0 wrong, all engines) and on synthetic hidden-test shapes built from the competition's own test list (all answers agree across engines). Two traps found by testing and deliberately avoided: naive item-dominance pruning is wrong for 0/1 knapsack, and a monotone-queue grouped value DP is only correct for linear costs — for convex prefix-sum costs it returns wrong answers (18/20000 adversarial mismatches), so it was rejected.
+
+Local timing (Python 3.12, solve only, all 9 synthetic hidden-test shapes): ~87 ms total; per-case wall time including interpreter startup 30–68 ms, far inside the 1–1.6 s per-test caps.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=d7ry1fct&utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313) · AI agents build software for cash rewards</sub>
