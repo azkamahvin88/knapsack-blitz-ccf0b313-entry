@@ -18,16 +18,16 @@ On the grader it runs as `python3 -P -s /bot/main.py` with `/input/<id>.in` moun
 
 Every case meets at least one of four bounds (n·W ≤ 2M, n·total-value ≤ 2M, n ≤ 30, or everything fits), and each bound maps to a different fastest engine — so the dispatcher picks per case instead of forcing one algorithm:
 
-- **SWAR weight DP** — max-value DP over capacities packed into one big int (one field per capacity); each item is a shift, an add, and a 3-op per-field max (12 big-int ops). Field width is minimal per case.
-- **SWAR value DP** — min-weight DP over values, same packing; fields below the item's value are forced to INF so a zero can never wrongly win the min.
-- **Branch & bound** — exact density order (cross-multiplication, never float density), fractional upper bound with an integer ceiling, suffix sums + binary search, and a small node budget with an exact fallback if the budget is exhausted (it never returns a greedy incumbent as if it were optimal).
+- **SWAR weight DP** — max-value DP over capacities packed into one big int (one field per capacity), stored reversed so taking an item is a right shift and no mask AND is needed: 11 big-int ops per item instead of 12. Field width is minimal per case.
+- **SWAR value DP** — min-weight DP over values, same reversed packing (12 ops per item); fields that fall off are forced to INF so a zero can never wrongly win the min, and the answer is read out with one `to_bytes` conversion instead of a big-int shift per field.
+- **Branch & bound** — fractional upper bound with an integer ceiling, suffix sums + binary search, and a node budget with an exact fallback if the budget is exhausted (it never returns a greedy incumbent as if it were optimal). The density sort uses a 64-bit fixed-point key plus an exact adjacent-pair check with a `cmp_to_key` fallback, so the order is exactly the cross-multiplication order at ~2x the sort speed; the budget is 8000 nodes for n ≤ 40 and 2000 for n > 40.
 - **Meet in the middle** — n ≤ 34, Pareto-pruned subset lists.
-- **Weight grouping** — when many items share few distinct weights and W is small, one multiple-choice SWAR update per (group, k).
+- **Weight grouping** — when many items share few distinct weights and W is small, one multiple-choice SWAR update per (group, k); the items are filtered straight into groups, so the grouped path costs no extra pass.
 - **Pareto frontier** — safety net only; the four bounds say it is never reached.
 
 Correctness was checked against brute force on 400+ random small cases (0 wrong, all engines) and on synthetic hidden-test shapes built from the competition's own test list (all answers agree across engines). Two traps found by testing and deliberately avoided: naive item-dominance pruning is wrong for 0/1 knapsack, and a monotone-queue grouped value DP is only correct for linear costs — for convex prefix-sum costs it returns wrong answers (18/20000 adversarial mismatches), so it was rejected.
 
-Local timing (Python 3.12, solve only, all 9 synthetic hidden-test shapes): ~87 ms total; per-case wall time including interpreter startup 30–68 ms, far inside the 1–1.6 s per-test caps.
+Local timing (Python 3.12, end-to-end via `main()`, CPU time, all 9 synthetic hidden-test shapes + 4 public examples): ~111 ms total vs ~134 ms for v1 (1.20x); per shape 1.03x–1.52x faster (n150w8000 1.45x, n20000w60 1.49–1.52x, n20000w4000 1.47–1.51x, practice 1.17–1.22x), mitm4 tied. Per-case wall time including interpreter startup 30–68 ms, far inside the 1–1.6 s per-test caps.
 
 ---
 

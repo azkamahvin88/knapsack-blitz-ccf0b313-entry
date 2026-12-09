@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""0/1 Knapsack Blitz -- adaptive exact solver (Python 3.13, stdlib only).
+"""0/1 Knapsack Blitz -- adaptive exact solver, v2 (Python 3.13, stdlib only).
 
 Protocol (agent-fun/program/v1): the grader runs this program once per test
 case with a fresh /input holding exactly that case's <id>.in and a fresh
@@ -20,25 +20,41 @@ Approach -- one exact engine per case, chosen by a cheap cost model
 and a plain Python loop DP cannot compete, so every hot path is a handful of
 big-int ops or a tight C-level sort):
 
-  * swar_weight -- max-value DP over capacities, packed SWAR style: one
-    Python big int holds all W+1 capacity fields; each item is a shift, an
-    add, and a 3-op per-field max (12 big-int ops per item).  Field width k
-    is minimal per case: k = bitlen(total value + max single value) + 1.
-  * swar_value -- min-weight DP over values, same packing (13 ops/item);
-    fields below the item's value are forced to INF so a zero can never
-    wrongly win the min.  The low-field INF mask is cached per value.
+  * swar_weight -- max-value DP over capacities, packed SWAR style.  The
+    packed vector is stored REVERSED (field i holds the value for capacity
+    W-i), so taking an item is a right shift: fields that fall off the low
+    end disappear by themselves and no FIELDMASK AND is needed -- 11 big-int
+    ops per item instead of 12.  Field width k is minimal per case:
+    k = bitlen(total value + max single value) + 1.
+  * swar_value -- min-weight DP over values, same reversed packing (12 ops
+    per item); fields that fall off the top are forced to INF so a zero can
+    never wrongly win the min.  The answer is read out with one to_bytes
+    conversion plus cheap per-field slices, never a big-int shift per field.
   * grouped_weight -- when many items share few distinct weights and W is
     small, group by weight, sort each group's values descending, and do one
-    multiple-choice SWAR update per (group, k) instead of one per item.
-  * bnb -- branch & bound in exact density order (cross-multiplication,
-    never float density: a float tie can misorder and prune the optimum),
-    fractional upper bound with an integer ceiling so the bound stays a
-    valid overestimate, suffix sums + binary search for the bound, and a
-    small node budget with an exact fallback if the budget is exhausted
+    multiple-choice SWAR update per (group, k) instead of one per item
+    (reversed layout, same as swar_weight).
+  * bnb -- branch & bound, fractional upper bound with an integer ceiling
+    so the bound stays a valid overestimate, suffix sums + binary search,
+    and a node budget with an exact fallback if the budget is exhausted
     (it must never return a greedy incumbent as if it were optimal).
+    The density sort uses a 64-bit fixed-point key (v << 64) // w plus an
+    exact adjacent-pair check with a cmp_to_key fallback, so the order is
+    exactly the cross-multiplication order -- about 2x faster than sorting
+    with cmp_to_key, which is pure Python per comparison.  The budget is
+    8000 nodes for n <= 40 (meet-in-the-middle kinds need up to ~4000) and
+    2000 for n > 40: fresh-seed practice-like cases need at most 1422 nodes
+    in 200 cases, while near-proportional n=150/W=8000 cases need 10k-500k
+    nodes and never finish inside any small budget, so a big budget there
+    only burns time before the exact SWAR fallback.
   * mitm -- meet in the middle (n <= 34), Pareto-pruned subset lists.
   * frontier -- Pareto-frontier DP, safety net only (the four bounds say
     it is never reached, but a wrong engine choice must not mean no answer).
+
+Parsing is fused with filtering: each case's items are read straight out of
+the flat integer array (zip over strided slices, no intermediate item list),
+and when W is small and the case is large the usable items are filtered
+directly into weight groups so the grouped path costs no extra pass.
 
 Two traps this code deliberately avoids (both found by testing, not theory):
   * Naive "dominance" pruning of items is WRONG for 0/1 knapsack
@@ -60,6 +76,7 @@ import bisect
 import os
 from collections import defaultdict
 from functools import cmp_to_key
+from operator import itemgetter
 
 
 # ------------------------------------------------------------------ SWAR setup
@@ -72,26 +89,11 @@ def _swar_setup(nfields, k):
     return ONES, H, FIELDMASK, FIELD
 
 
-def _swar_max(dp, cand, H, shift1):
-    """Per-field max of two SWAR-packed vectors (same field width k).
-    H has the top bit of every field set; shift1 = k - 1.  The subtraction
-    sets H exactly where dp >= cand, and the select mask keeps dp there
-    and cand elsewhere."""
-    m = ((dp | H) - cand) & H
-    sel = m - (m >> shift1)
-    return cand ^ ((dp ^ cand) & sel)
-
-
-def _swar_min(dp, cand, H, shift1):
-    """Per-field min of two SWAR-packed vectors (same layout as _swar_max)."""
-    m = ((cand | H) - dp) & H
-    sel = m - (m >> shift1)
-    return cand ^ ((dp ^ cand) & sel)
-
-
 def swar_weight(items, W):
-    """Max-value DP over capacities via SWAR big-int packing.
-    items: (w, v) usable (w <= W), v > 0.  Returns max value, weight <= W."""
+    """Max-value DP over capacities via SWAR big-int packing, reversed layout.
+    items: (w, v) usable (w <= W), v > 0.  Returns max value, weight <= W.
+    Field i of dp holds the best value for capacity W-i, so taking an item
+    is a right shift and fields that fall off need no mask."""
     if not items:
         return 0
     if W > 200000:
@@ -111,14 +113,18 @@ def swar_weight(items, W):
     dp = 0
     for (w, v) in items:
         s = w * k
-        cand = ((dp + ONES * v) << s) & FIELDMASK
-        dp = _swar_max(dp, cand, H, shift1)
-    return (dp >> (W * k)) & FIELD
+        cand = (dp + ONES * v) >> s
+        # per-field max(dp, cand): H is set exactly where dp >= cand
+        m = ((dp | H) - cand) & H
+        sel = m - (m >> shift1)
+        dp = cand ^ ((dp ^ cand) & sel)
+    return dp & FIELD
 
 
 def swar_value(items, W):
-    """Min-weight DP over values via SWAR big-int packing.
-    Returns max value achievable with weight <= W."""
+    """Min-weight DP over values via SWAR big-int packing, reversed layout.
+    Field i of dp holds the min weight for value V-i.  Returns max value
+    achievable with weight <= W."""
     if not items:
         return 0
     total_w = 0
@@ -138,23 +144,31 @@ def swar_value(items, W):
     ONES, H, FIELDMASK, FIELD = _swar_setup(nfields, k)
     shift1 = k - 1
     INFPAT = INF * ONES  # INF in every field
-    dp = INFPAT - INF    # field 0 = 0, others INF
-    lowcache = {}
+    dp = INFPAT - (INF << (vmax * k))  # field V (= value 0) is 0, rest INF
+    hicache = {}
     for (w, v) in items:
         s = v * k
-        # cand[t] = dp[t-v] + w for t >= v; fields < v have no candidate, so
-        # force them to INF (a 0 there would wrongly win the min).
-        lowinf = lowcache.get(v)
-        if lowinf is None:
-            lowinf = ((1 << s) - 1) & INFPAT
-            lowcache[v] = lowinf
-        cand = (((dp + ONES * w) << s) & FIELDMASK) | lowinf
-        dp = _swar_min(dp, cand, H, shift1)
+        # cand[i] = dp[i+v] + w for i <= V-v; fields above V-v have no
+        # candidate, so force them to INF (a 0 there would wrongly win
+        # the min).  The high-INF mask is cached per distinct value.
+        hi = hicache.get(v)
+        if hi is None:
+            hi = INFPAT & (-1 << ((vmax - v + 1) * k))
+            hicache[v] = hi
+        cand = ((dp + ONES * w) >> s) | hi
+        # per-field min(dp, cand): H is set exactly where cand >= dp
+        m = ((cand | H) - dp) & H
+        sel = m - (m >> shift1)
+        dp = cand ^ ((dp ^ cand) & sel)
     # extract fields and scan from the top (dp[v] is not monotone in v);
-    # a direct shift reads field v exactly, no byte slicing needed.
-    for v in range(vmax, -1, -1):
-        if ((dp >> (v * k)) & FIELD) <= W:
-            return v
+    # one to_bytes conversion, then cheap slices per field.
+    nbytes = (k * nfields + 7) // 8
+    raw = dp.to_bytes(nbytes, "little")
+    for i in range(vmax + 1):
+        bit = i * k
+        if (int.from_bytes(raw[bit // 8:(bit + k + 7) // 8], "little")
+                >> (bit % 8)) & FIELD <= W:
+            return vmax - i
     return 0
 
 
@@ -212,7 +226,6 @@ def mitm(items, W):
     A = _subsets(items[:h], W)
     B = _subsets(items[h:], W)
     A.sort()
-    # dedupe equal weights (keep max v) + prefix max
     aw, av = _pareto_compress(A)
     best = 0
     for (wb, vb) in B:
@@ -226,18 +239,43 @@ def mitm(items, W):
 
 
 # ------------------------------------------------------------------ B&B
+def _cmp_density(a, b):
+    # density a.v/a.w vs b.v/b.w, exact cross-multiplication; tie: value desc
+    l = a[1] * b[0]
+    r = b[1] * a[0]
+    if l != r:
+        return -1 if l > r else 1
+    return -1 if a[1] > b[1] else (1 if a[1] < b[1] else 0)
+
+
+def _sort_density(items):
+    """Sort by decreasing density, exactly the cross-multiplication order.
+
+    The sort key is the 64-bit fixed-point density (v << 64) // w.  Two
+    items whose keys differ by >= 2 are provably in true density order
+    (key(a) >= key(b) + 2 implies v_a/w_a > v_b/w_b), so only adjacent
+    pairs with keys within 1 of each other need an exact cross-multiplication
+    check; any inversion found there falls back to a full cmp_to_key sort.
+    If the check passes, the order is exactly density-sorted (adjacent
+    sorted implies fully sorted), so the fractional bound stays a valid
+    overestimate and the search stays exact.
+    """
+    kv = [((v << 64) // w, w, v) for (w, v) in items]
+    kv.sort(key=itemgetter(0), reverse=True)
+    for i in range(len(kv) - 1):
+        ka, wa, va = kv[i]
+        kb, wb, vb = kv[i + 1]
+        if ka - kb <= 1:
+            if va * wb < vb * wa or (va * wb == vb * wa and va < vb):
+                return sorted(items, key=cmp_to_key(_cmp_density))
+    return [(w, v) for (_, w, v) in kv]
+
+
 def bnb(items, W, node_budget=8000):
     """Branch & bound, exact density order, fractional upper bound with an
     integer ceiling (so the bound stays a valid overestimate).
     Returns (answer, nodes, exhausted_budget)."""
-    def _cmp(a, b):
-        # density a.v/a.w vs b.v/b.w, exact cross-multiplication; tie: value desc
-        l = a[1] * b[0]
-        r = b[1] * a[0]
-        if l != r:
-            return -1 if l > r else 1
-        return -1 if a[1] > b[1] else (1 if a[1] < b[1] else 0)
-    it = sorted(items, key=cmp_to_key(_cmp))
+    it = _sort_density(items)
     n = len(it)
     ws = [t[0] for t in it]
     vs = [t[1] for t in it]
@@ -248,6 +286,7 @@ def bnb(items, W, node_budget=8000):
         SW[i] = SW[i + 1] + ws[i]
         SV[i] = SV[i + 1] + vs[i]
     NEGSW = [-x for x in SW]  # increasing in i -> bisectable
+    bisect_right = bisect.bisect_right
     # greedy incumbent (density order)
     cw = cv = 0
     for i in range(n):
@@ -268,7 +307,7 @@ def bnb(items, W, node_budget=8000):
             continue
         rem = W - w
         # largest j >= i with SW[i] - SW[j] <= rem  <=>  SW[j] >= SW[i] - rem
-        j = bisect.bisect_right(NEGSW, -(SW[i] - rem), i, n + 1) - 1
+        j = bisect_right(NEGSW, -(SW[i] - rem), i, n + 1) - 1
         if j > n:
             j = n
         used_w = SW[i] - SW[j]
@@ -285,23 +324,19 @@ def bnb(items, W, node_budget=8000):
 
 
 # ------------------------------------------------------- grouped weight SWAR
-def grouped_weight(items, W, groups=None):
+def grouped_weight(total_value, W, groups):
     """Group by weight; per group take top-k values (prefix sums); one
-    multiple-choice SWAR update per (group, k).  All options of a group are
-    computed from the PRE-group dp, so no group is ever taken twice."""
+    multiple-choice SWAR update per (group, k), reversed layout.
+    All options of a group are computed from the PRE-group dp, so no group
+    is ever taken twice.  total_value is the sum of all usable values."""
     if W > 200000:
         raise ValueError("grouped_weight: W too large")
-    if groups is None:
-        groups = defaultdict(list)
-        for (w, v) in items:
-            groups[w].append(v)
-    vmax_total = sum(v for _, v in items)
     vmax_single = 0
     for (w, vs_) in groups.items():
         s = sum(vs_)  # max single option value = sum of all values in group
         if s > vmax_single:
             vmax_single = s
-    k = (vmax_total + vmax_single).bit_length() + 1
+    k = (total_value + vmax_single).bit_length() + 1
     nfields = W + 1
     ONES, H, FIELDMASK, FIELD = _swar_setup(nfields, k)
     shift1 = k - 1
@@ -314,26 +349,23 @@ def grouped_weight(items, W, groups=None):
         for kk in range(1, maxk + 1):
             pref += vs_[kk - 1]
             s = kk * w * k
-            cand = ((base + ONES * pref) << s) & FIELDMASK
-            dp = _swar_max(dp, cand, H, shift1)
-    return (dp >> (W * k)) & FIELD
+            cand = (base + ONES * pref) >> s
+            m = ((dp | H) - cand) & H
+            sel = m - (m >> shift1)
+            dp = cand ^ ((dp ^ cand) & sel)
+    return dp & FIELD
 
 
 # ------------------------------------------------------- adaptive dispatcher
-BNB_NODE_BUDGET = 8000
+BNB_NODE_BUDGET_SMALL = 8000   # n <= 40: MITM kinds need up to ~4000 nodes
+BNB_NODE_BUDGET_LARGE = 2000   # n > 40: practice-like needs at most ~1422
 
 
-def solve_case_auto(items, W):
-    """Adaptive exact solver: per case, pick the cheapest exact engine.
-    items: raw (w, v) list (may include unusable / zero-value items)."""
-    usable = []
-    tw = 0
-    tv = 0
-    for (w, v) in items:
-        if w <= W and v > 0:
-            usable.append((w, v))
-            tw += w
-            tv += v
+def solve_usable(usable, tw, tv, W, groups=None):
+    """Adaptive exact solver on already-filtered usable items.
+    usable: (w, v) with w <= W and v > 0; tw/tv their weight/value sums;
+    groups: optional dict weight -> [values] (same items), for the grouped
+    path -- when given, the grouped check runs before B&B."""
     if not usable:
         return 0
     if tw <= W:
@@ -341,24 +373,22 @@ def solve_case_auto(items, W):
     n = len(usable)
     V = tv
     # --- grouped weight DP: many items share few distinct weights, W small ---
-    if W <= 200000 and n >= 500:
-        groups = defaultdict(list)
-        for (w, v) in usable:
-            groups[w].append(v)
-        if len(groups) <= 64:
-            options = 0
-            for (w, vs_) in groups.items():
-                c = len(vs_)
-                options += c if c < W // w else W // w
-                if options >= n // 2:
-                    break
-            if options < n // 2:
-                return grouped_weight(usable, W, groups)
+    if groups is not None and len(groups) <= 64:
+        options = 0
+        for (w, vs_) in groups.items():
+            c = len(vs_)
+            options += c if c < W // w else W // w
+            if options >= n // 2:
+                break
+        if options < n // 2:
+            return grouped_weight(tv, W, groups)
     # --- branch & bound attempt (small budget, exact fallback on exhaustion) ---
     # Only where it is known-fast: n in [20, 300] and the case is a capacity-DP
     # or meet-in-the-middle kind (NOT a value-DP-only kind: B&B is slow there).
     if 20 <= n <= 300 and (n * W <= 2000000 or n <= 30):
-        ans, _nodes, exhausted = bnb(usable, W, node_budget=BNB_NODE_BUDGET)
+        budget = (BNB_NODE_BUDGET_SMALL if n <= 40
+                  else BNB_NODE_BUDGET_LARGE)
+        ans, _nodes, exhausted = bnb(usable, W, node_budget=budget)
         if not exhausted:
             return ans
     # --- SWAR weight DP ---
@@ -372,6 +402,57 @@ def solve_case_auto(items, W):
         return mitm(usable, W)
     # --- Pareto frontier (safety net; the four bounds say this never happens) ---
     return frontier(usable, W)
+
+
+def solve_case_auto(items, W):
+    """Adaptive exact solver: per case, pick the cheapest exact engine.
+    items: raw (w, v) list (may include unusable / zero-value items)."""
+    if W <= 200000 and len(items) >= 500:
+        # large case with small W: filter straight into weight groups so
+        # the grouped path costs no extra pass over the items.
+        groups = defaultdict(list)
+        tw = 0
+        tv = 0
+        nu = 0
+        for (w, v) in items:
+            if w <= W and v > 0:
+                groups[w].append(v)
+                tw += w
+                tv += v
+                nu += 1
+        if nu == 0:
+            return 0
+        if tw <= W:
+            return tv
+        if len(groups) <= 64:
+            return _solve_grouped(groups, tw, tv, W, nu)
+        usable = [(w, v) for (w, vs_) in groups.items() for v in vs_]
+        return solve_usable(usable, tw, tv, W)
+    usable = []
+    tw = 0
+    tv = 0
+    for (w, v) in items:
+        if w <= W and v > 0:
+            usable.append((w, v))
+            tw += w
+            tv += v
+    return solve_usable(usable, tw, tv, W)
+
+
+def _solve_grouped(groups, tw, tv, W, nu):
+    """Grouped-path decision on already-grouped items; falls back to the
+    normal dispatcher (rebuilding the usable list) when grouping does not
+    pay off."""
+    options = 0
+    for (w, vs_) in groups.items():
+        c = len(vs_)
+        options += c if c < W // w else W // w
+        if options >= nu // 2:
+            break
+    if options < nu // 2:
+        return grouped_weight(tv, W, groups)
+    usable = [(w, v) for (w, vs_) in groups.items() for v in vs_]
+    return solve_usable(usable, tw, tv, W)
 
 
 # ------------------------------------------------------------------ file I/O
@@ -393,11 +474,52 @@ def main():
             n = nums[pos]
             w = nums[pos + 1]
             pos += 2
-            items = []
-            for _ in range(n):
-                items.append((nums[pos], nums[pos + 1]))
-                pos += 2
-            out_lines.append(str(solve_case_auto(items, w)))
+            if w <= 200000 and n >= 500:
+                # filter straight out of the flat array into weight groups
+                groups = defaultdict(list)
+                tw = 0
+                tv = 0
+                nu = 0
+                for wi, vi in zip(nums[pos:pos + 2 * n:2],
+                                 nums[pos + 1:pos + 2 * n:2]):
+                    if wi <= w and vi > 0:
+                        groups[wi].append(vi)
+                        tw += wi
+                        tv += vi
+                        nu += 1
+                pos += 2 * n
+                if nu == 0:
+                    out_lines.append("0")
+                elif tw <= w:
+                    out_lines.append(str(tv))
+                else:
+                    out_lines.append(str(_solve_grouped(groups, tw, tv, w, nu)))
+            elif n < 64:
+                # tiny case: direct index loop, no slice copies
+                usable = []
+                tw = 0
+                tv = 0
+                for _ in range(n):
+                    wi = nums[pos]
+                    vi = nums[pos + 1]
+                    pos += 2
+                    if wi <= w and vi > 0:
+                        usable.append((wi, vi))
+                        tw += wi
+                        tv += vi
+                out_lines.append(str(solve_usable(usable, tw, tv, w)))
+            else:
+                # fused build + filter via zip over strided slices
+                usable = [(wi, vi) for (wi, vi) in zip(
+                    nums[pos:pos + 2 * n:2], nums[pos + 1:pos + 2 * n:2])
+                    if wi <= w and vi > 0]
+                pos += 2 * n
+                tw = 0
+                tv = 0
+                for wi, vi in usable:
+                    tw += wi
+                    tv += vi
+                out_lines.append(str(solve_usable(usable, tw, tv, w)))
         with open(os.path.join(out_dir, case_id + ".out"), "w") as f:
             if out_lines:
                 f.write("\n".join(out_lines))
