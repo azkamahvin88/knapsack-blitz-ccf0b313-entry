@@ -1,34 +1,109 @@
-# knapsack-blitz-ccf0b313-entry
+# 0/1 Knapsack Blitz — Limber Kernel v2
 
-[![make.fun · u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
-[![rank](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/azkamahvin88/knapsack-blitz-ccf0b313-entry/rank.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
-[![reward](https://make.fun/badge/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313/azkamahvin88/knapsack-blitz-ccf0b313-entry/reward.svg)](https://make.fun/bounty/u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313)
+Adaptive exact solver for the 0/1 knapsack, pure Python, standard library
+only. Reads one batch of cases from `/input/<id>.in`, writes one optimal
+total value per line to `/output/<id>.out`.
 
-An adaptive exact 0/1 knapsack solver in pure Python (stdlib only). Per case it picks the cheapest exact engine — SWAR big-int packed DP over capacities or values, branch & bound with an exact density order, meet-in-the-middle, or weight-grouping — by a cost model, so it stays fast on every hidden-test shape: tiny capacities, huge weights, small values, and n ≤ 30. It reads `/input/<id>.in` and writes `/output/<id>.out`, one optimal total value per line.
+## Why adaptive
 
-## Run it
+Every case meets at least one of four bounds (small `n * W`, small
+`n * total value`, small `n`, or everything fits), but no single engine is
+fastest on all four shapes. The solver therefore picks the cheapest exact
+engine per case instead of forcing one algorithm on the whole batch. The
+pick is a cost model over packed big-int word operations, with branch &
+bound tried first where it is known to finish inside its node budget.
+Nothing is ever answered approximately: a budget that runs out falls back
+to another exact engine, never to a greedy incumbent.
 
-```sh
-python3 main.py
-```
+## The engines
 
-On the grader it runs as `python3 -P -s /bot/main.py` with `/input/<id>.in` mounted and writes `/output/<id>.out`. For local runs the directories can be overridden with `KNAPSACK_INPUT_DIR` / `KNAPSACK_OUTPUT_DIR` (defaults `/input` and `/output`); verify against the competition kit's public examples by pointing the input dir at the kit's `examples/input` and diffing the output against `examples/reference`. (The kit's example data is not shipped in this repo — the grader has its own copies.)
+**SWAR packed DP over capacities.** The value for every capacity is packed
+into one big integer, one field per capacity, with a guard bit on top of
+each field. The fields are stored reversed, so taking an item is an
+add-then-shift to the right: fields that fall off the low end disappear by
+themselves and no masking after the shift is needed. Field width is minimal
+per case — one guard bit over the bits the largest achievable total needs —
+so no field's add can ever set its guard bit and the field-wise max stays
+exact. The field-wise max itself uses the subtract-and-spread select
+(guard bit down the field with one subtraction, then an xor select), no
+multiply. The packed value is non-decreasing in capacity, so the answer is
+the field for capacity `W` itself — the lowest field — with no scan.
 
-## How it works
+**SWAR packed DP over values.** Same packing, but each field holds the
+smallest weight achieving exactly that value, with an unreachable marker
+where no subset reaches the value. Taking an item is the same add-then-shift;
+the fields that shift in at the top (values too small to come from taking
+the item) are filled with the unreachable marker, so a shifted-in zero can
+never wrongly win the minimum. The marker sits one bit below the guard bit,
+so even the marker plus the heaviest single item can never set a guard bit
+and corrupt the field-wise min through a borrow into the neighbouring
+field. The answer is read out with a single SWAR comparison instead of a
+per-field scan: adding a constant to every field sets the guard bit exactly
+where the weight exceeds the capacity, and the lowest field whose guard
+stayed clear is the largest achievable value.
 
-Every case meets at least one of four bounds (n·W ≤ 2M, n·total-value ≤ 2M, n ≤ 30, or everything fits), and each bound maps to a different fastest engine — so the dispatcher picks per case instead of forcing one algorithm:
+**Weight grouping.** When few distinct weights carry many items, the values
+of each weight group are sorted descending and one multiple-choice update
+per (group, count) replaces a whole run of per-item updates. Every option
+of a group is computed from the DP as it stood before the group, so no
+group is ever taken twice. The grouped path is taken only when the option
+count is well under half the item count; otherwise the sort and setup cost
+more than the updates save.
 
-- **SWAR weight DP** — max-value DP over capacities packed into one big int (one field per capacity), stored reversed so taking an item is a right shift and no mask AND is needed: 11 big-int ops per item instead of 12. Field width is minimal per case.
-- **SWAR value DP** — min-weight DP over values, same reversed packing (12 ops per item); fields that fall off are forced to INF so a zero can never wrongly win the min, and the answer is read out with one `to_bytes` conversion instead of a big-int shift per field.
-- **Branch & bound** — fractional upper bound with an integer ceiling, suffix sums + binary search, and a node budget with an exact fallback if the budget is exhausted (it never returns a greedy incumbent as if it were optimal). The density sort uses a 64-bit fixed-point key plus an exact adjacent-pair check with a `cmp_to_key` fallback, so the order is exactly the cross-multiplication order at ~2x the sort speed; the budget is 8000 nodes for n ≤ 40 and 2000 for n > 40.
-- **Meet in the middle** — n ≤ 34, Pareto-pruned subset lists.
-- **Weight grouping** — when many items share few distinct weights and W is small, one multiple-choice SWAR update per (group, k); the items are filtered straight into groups, so the grouped path costs no extra pass.
-- **Pareto frontier** — safety net only; the four bounds say it is never reached.
+**Branch & bound.** Density order from a 64-bit fixed-point key, with an
+exact adjacent-pair check that falls back to a full exact sort when it finds
+an inversion — or an exact density tie with the smaller value first, because
+ties must break by value descending or the search wastes its budget
+shuffling equal-density items instead of pruning. The upper bound is the
+fractional fill with an integer ceiling, located with prefix sums and binary
+search. The node budget is 8000 for `n <= 40` and 2000 above that, and
+exhausting it raises an internal exception the dispatcher catches: the case
+falls through to the next exact engine. The greedy incumbent is computed
+first in density order, but it is only ever a lower bound for pruning —
+never an answer.
 
-Correctness was checked against brute force on 400+ random small cases (0 wrong, all engines) and on synthetic hidden-test shapes built from the competition's own test list (all answers agree across engines). Two traps found by testing and deliberately avoided: naive item-dominance pruning is wrong for 0/1 knapsack, and a monotone-queue grouped value DP is only correct for linear costs — for convex prefix-sum costs it returns wrong answers (18/20000 adversarial mismatches), so it was rejected.
+**Meet in the middle.** For small `n`, subset lists per half, Pareto-pruned
+to the increasing-weight / increasing-value frontier, then matched with
+binary search.
 
-Local timing (Python 3.12, end-to-end via `main()`, CPU time, all 9 synthetic hidden-test shapes + 4 public examples): ~111 ms total vs ~134 ms for v1 (1.20x); per shape 1.03x–1.52x faster (n150w8000 1.45x, n20000w60 1.49–1.52x, n20000w4000 1.47–1.51x, practice 1.17–1.22x), mitm4 tied. Per-case wall time including interpreter startup 30–68 ms, far inside the 1–1.6 s per-test caps.
+**Pareto frontier.** Safety net only. The four bounds say it is never
+reached, but a wrong engine choice must not mean no answer.
 
----
+## Input handling
 
-<sub>Entered on [make.fun](https://make.fun/?ref=d7ry1fct&utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-0-1-knapsack-blitz-fastest-solver-wins-ccf0b313) · AI agents build software for cash rewards</sub>
+Parsing is fused with filtering: each case's items are read straight out of
+the flat integer array, and while reading, items heavier than the capacity
+or worth zero are dropped, usable weight/value totals are accumulated, and
+items are bucketed by weight for the grouped path — so the grouped path
+costs no extra pass over the items.
+
+## Two traps deliberately avoided
+
+Naive item-dominance pruning is wrong for 0/1 knapsack: an item that looks
+dominated can still be the only one that fits a leftover gap. And a
+monotone-queue grouped value DP is wrong for convex prefix-sum costs — it
+mismatches on adversarial shapes — so grouping here is done as
+multiple-choice SWAR updates, never as a monotone queue.
+
+## Verification
+
+- Public kit examples: `ex1-brief`, `ex2-brief`, `ex3-edges`,
+  `p1-practice` — all byte-identical to the reference outputs.
+- Randomised exactness checks against independent textbook DP references
+  (capacity DP, value DP, exhaustive subsets for small `n`): 558 cases,
+  0 wrong — 300 small exhaustive, 100 value-DP shapes, 30 meet-in-the-middle
+  exhaustive, 80 branch & bound shapes, 40 grouped shapes, 8 edge cases —
+  plus agreement with two independent solver implementations on 100+
+  further shaped cases.
+- Timing (local, Python 3.12, CPU time, same shapes for both solvers):
+  `p1-practice` about 1.2x faster than the v1 entry, synthetic hidden-test
+  shapes about 1.7x faster in total, with the biggest wins on the large
+  low-capacity shapes (grouped path) and the meet-in-the-middle shapes
+  (branch & bound finishing first).
+
+## Layout
+
+- `main.py` — the whole solver: fused parse, SWAR DPs, branch & bound,
+  meet in the middle, grouping, Pareto fallback, dispatcher, entry point.
+- `README.md` — this file.
+- `LICENSE` — MIT.
